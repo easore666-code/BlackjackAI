@@ -1,4 +1,3 @@
-
 name: Unpack Android Project
 
 on:
@@ -19,6 +18,10 @@ jobs:
           mkdir -p /tmp/blackjack
           unzip -o BlackjackAI-Android-Starter.zip -d /tmp/blackjack
           cp -a /tmp/blackjack/. .
+
+      - name: Remove build workflow for separate setup
+        run: |
+          rm -f .github/workflows/android.yml
 
       - name: Commit project files
         run: |
