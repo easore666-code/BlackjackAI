@@ -66,8 +66,13 @@ class StakeTableTrackerTest {
 
     @Test
     fun betChipIsNotUsedWhenTheRealTotalPillIsMissing() {
-        val tracker = StakeTableTracker()
-        val result = tracker.parse(tableFrame(includePill = false), "jul", 1080, 2340, 1000L)
+        val lines = listOf(
+            l("jul", 680, 1305, 710, 1324),
+            l("16", 620, 1080, 672, 1118),     // bet chip directly above the seat
+            l("6", 327, 900, 393, 933),        // dealer up card
+            l("下一局游戏即将开始", 312, 1545, 770, 1592)
+        )
+        val result = StakeTableTracker().parse(lines, "jul", 1080, 2340, 1000L)
         assertTrue(result.seatFound)
         assertEquals("jul", result.seatName)
         assertNull(result.playerTotal)

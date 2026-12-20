@@ -38,7 +38,10 @@ object RoundStore {
 
     fun find(context: Context, id: Long): RoundRecord? = load(context).firstOrNull { it.id == id }
 
-    fun isPending(context: Context, id: Long): Boolean = find(context, id)?.outcome == null
+    fun isPending(context: Context, id: Long): Boolean {
+        val record = find(context, id) ?: return false
+        return record.outcome == null
+    }
 
     fun clear(context: Context) {
         synchronized(lock) {

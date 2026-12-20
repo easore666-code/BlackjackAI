@@ -13,7 +13,7 @@ class BlackjackEngineTest {
     @Test
     fun hardTotalsFollow8dS17DasChart() {
         assertEquals("HIT", action(listOf(2, 3), 2))            // 5
-        assertEquals("HIT", action(listOf(4, 4), 6))            // 8
+        assertEquals("HIT", action(listOf(2, 6), 6))            // 8
         assertEquals("DOUBLE", action(listOf(4, 5), 3))         // 9 vs 3
         assertEquals("HIT", action(listOf(4, 5), 2))            // 9 vs 2
         assertEquals("HIT", action(listOf(4, 5), 7))            // 9 vs 7
@@ -37,7 +37,7 @@ class BlackjackEngineTest {
     fun doublingIsOnlyAllowedOnTwoCards() {
         assertEquals("HIT", action(listOf(5, 3, 3), 6))   // 3-card 11
         assertEquals("HIT", action(listOf(2, 3, 5), 6))   // 3-card 10
-        assertEquals("HIT", action(listOf(4, 5), 6))      // 2-card 9 can double
+        assertEquals("DOUBLE", action(listOf(4, 5), 6))   // 2-card 9 can double
     }
 
     @Test

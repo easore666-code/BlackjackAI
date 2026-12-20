@@ -181,7 +181,13 @@ class MainActivity : Activity() {
             val cards = parseCardList(playerInput.text.toString())
             val dealer = parseCardList(dealerInput.text.toString()).firstOrNull()
             if (cards.isEmpty() || dealer == null) throw IllegalArgumentException("missing cards")
-            val advice = BlackjackEngine.advise(cards, dealer)
+            // A single number above 10 is a hand total (the OCR mirror fills the field that
+            // way when the cards themselves could not be read), so use total-only advice.
+            val advice = if (cards.size == 1 && cards[0] > 10) {
+                BlackjackEngine.adviseTotal(cards[0], dealer)
+            } else {
+                BlackjackEngine.advise(cards, dealer)
+            }
             result.text = "建议：${Labels.advice(advice.action)}\n${advice.reason}"
         } catch (_: Exception) {
             result.text = "请输入格式：玩家 10,6；庄家 10（A/J/Q/K 可写字母或 1/10）"
