@@ -31,6 +31,9 @@ class OverlayService : Service() {
             setTextColor(Color.WHITE); setTextSize(14f); setPadding(20, 14, 20, 14)
             setBackgroundColor(Color.argb(220, 15, 23, 42))
             gravity = Gravity.CENTER
+            // Keep the window in the top-right corner so its own text stays inside the region
+            // the parser ignores when the screen is captured again.
+            maxWidth = (resources.displayMetrics.widthPixels * 0.62f).toInt()
         }
         val type = if (android.os.Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE
         val params = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type,

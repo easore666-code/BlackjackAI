@@ -6,7 +6,7 @@ import android.content.Context
 object Prefs {
     private const val FILE = "blackjack_settings"
     private const val KEY_STAKE_USERNAME = "stake_username"
-    const val DEFAULT_STAKE_USERNAME = "easore"
+    const val DEFAULT_STAKE_USERNAME = "Dilu"
 
     fun stakeUsername(context: Context): String =
         context.getSharedPreferences(FILE, Context.MODE_PRIVATE)

@@ -25,9 +25,10 @@ class MainActivity : Activity() {
             val overlayText = intent?.getStringExtra(ScreenCaptureService.EXTRA_OVERLAY_TEXT) ?: return
             val playerTotal = intent.getIntExtra(ScreenCaptureService.EXTRA_PLAYER_TOTAL, 0)
             val dealerUp = intent.getIntExtra(ScreenCaptureService.EXTRA_DEALER_UP, 0)
+            val cards = intent.getIntArrayExtra(ScreenCaptureService.EXTRA_PLAYER_CARDS) ?: IntArray(0)
             if (playerTotal > 0 && dealerUp > 0) {
-                playerInput.setText(playerTotal.toString())
-                dealerInput.setText(dealerUp.toString())
+                playerInput.setText(if (cards.isNotEmpty()) cards.joinToString(",") else playerTotal.toString())
+                dealerInput.setText(if (dealerUp == 1) "A" else dealerUp.toString())
             }
             result.text = overlayText.removePrefix("BLACKJACK AI\n")
         }
@@ -45,8 +46,8 @@ class MainActivity : Activity() {
             setText(Prefs.stakeUsername(this@MainActivity))
         }
         root.addView(usernameInput)
-        playerInput = EditText(this).apply { hint = "玩家牌，例如：10,6（A 写 1）"; setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY); inputType = 2 }
-        dealerInput = EditText(this).apply { hint = "庄家明牌，例如：10"; setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY); inputType = 2 }
+        playerInput = EditText(this).apply { hint = "玩家牌，例如：10,6（A 写 A 或 1）"; setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY) }
+        dealerInput = EditText(this).apply { hint = "庄家明牌，例如：10 或 A"; setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY) }
         root.addView(playerInput); root.addView(dealerInput)
         root.addView(Button(this).apply { text = "分析策略"; setOnClickListener { analyzeHand() } })
         result = title("等待输入牌面…", 18f).apply { setTextColor(Color.rgb(45, 212, 191)); gravity = Gravity.CENTER; minimumHeight = 120 }
@@ -54,7 +55,7 @@ class MainActivity : Activity() {
         root.addView(Button(this).apply { text = "授权屏幕采集"; setOnClickListener { requestCapture() } })
         root.addView(Button(this).apply { text = "从屏幕识别牌面"; setOnClickListener { Toast.makeText(this@MainActivity, "请点击“授权屏幕采集”，识别结果会显示在悬浮窗", Toast.LENGTH_LONG).show() } })
         root.addView(Button(this).apply { text = "开启悬浮窗建议"; setOnClickListener { openOverlaySettings() } })
-        root.addView(title("说明：OCR 通过 Stake 用户名定位您的座位，读取手牌点数和庄家明牌；暂未区分软牌（含 A）与对子，这类牌请以手动输入为准。", 12f))
+        root.addView(title("说明：OCR 通过 Stake 用户名定位座位，读取庄家明牌和您的点数，并尝试识别您的牌面。识别成功时按 8 副牌、庄家软 17 停牌、可加倍/分牌的基本策略给建议；识别失败时按点数（硬牌）估算。", 12f))
         setContentView(root)
         val filter = IntentFilter(ScreenCaptureService.ACTION_OCR_RESULT)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ocrReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -73,10 +74,34 @@ class MainActivity : Activity() {
 
     private fun analyzeHand() {
         try {
-            val cards = playerInput.text.toString().split(",", " ").filter { it.isNotBlank() }.map { it.trim().toInt() }
-            val advice = BlackjackEngine.advise(cards, dealerInput.text.toString().trim().toInt())
-            result.text = "建议：${advice.action}\n${advice.reason}\n置信度：${advice.probability}%"
-        } catch (_: Exception) { result.text = "请输入格式：玩家 10,6；庄家 10" }
+            val cards = parseCardList(playerInput.text.toString())
+            val dealer = parseCardList(dealerInput.text.toString()).firstOrNull()
+            if (cards.isEmpty() || dealer == null) throw IllegalArgumentException("missing cards")
+            val advice = BlackjackEngine.advise(cards, dealer)
+            result.text = "建议：${actionLabel(advice.action)}\n${advice.reason}"
+        } catch (_: Exception) {
+            result.text = "请输入格式：玩家 10,6；庄家 10（A/J/Q/K 可写字母或 1/10）"
+        }
+    }
+
+    private fun parseCardList(text: String): List<Int> =
+        text.split(',', ' ', '，', '+', '、', '/')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { parseCard(it) }
+
+    private fun parseCard(token: String): Int = when (token.uppercase()) {
+        "A", "ACE" -> 1
+        "J", "JACK", "Q", "QUEEN", "K", "KING", "10" -> 10
+        else -> token.toInt()
+    }
+
+    private fun actionLabel(action: String): String = when (action) {
+        "HIT" -> "要牌 HIT"
+        "STAND" -> "停牌 STAND"
+        "DOUBLE" -> "加倍 DOUBLE"
+        "SPLIT" -> "分牌 SPLIT"
+        else -> action
     }
 
     private fun requestCapture() {

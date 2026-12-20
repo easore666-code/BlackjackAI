@@ -14,70 +14,151 @@ data class OcrLine(
     val centerY: Int get() = (top + bottom) / 2
 }
 
+/** Screen rectangle of the user's cards, used for the second (cropped) OCR pass. */
+data class HandRegion(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    val width: Int get() = right - left
+    val height: Int get() = bottom - top
+}
+
 data class StakeParseResult(
-    val usernameFound: Boolean,
+    val seatFound: Boolean,
+    val seatName: String?,
     val playerTotal: Int?,
-    val dealerUp: Int?
+    val busted: Boolean,
+    val dealerUp: Int?,
+    val seatIndex: Int,
+    val hand: HandRegion?,
+    val detectedNames: List<String>
 )
 
 /**
- * Reads a Stake live blackjack table ("Speed Blackjack") from OCR lines with boxes.
+ * Stateful reader for a Stake live blackjack table ("Speed Blackjack", 7 seats).
  *
- * The user's seat is located by username, so the user can sit at any of the seats. The hand
- * total is the white pill directly above the username and the dealer up card is the white pill
- * below the dealer's cards. Positions are derived from the OCR boxes, so no fixed seat position
- * or fixed screen resolution is required.
+ * The user's seat is found by username, so it may be any of the 7 seats. Seat x positions are
+ * fixed fractions of the screen width for this table; the hand total pill, dealer up-card pill
+ * and the card region are derived from those positions plus the OCR boxes. A short lock on the
+ * last recognised seat keeps the overlay stable when one frame's username OCR is noisy.
  */
-object StakeTableParser {
-    private val waitPattern = Regex("下一局|即将开始")
+class StakeTableTracker {
+    private var lockedSeatX: Int? = null
+    private var lastMatchAt = 0L
 
-    fun parse(lines: List<OcrLine>, username: String, width: Int, height: Int): StakeParseResult {
+    fun reset() {
+        lockedSeatX = null
+        lastMatchAt = 0L
+    }
+
+    fun parse(lines: List<OcrLine>, username: String, width: Int, height: Int, now: Long): StakeParseResult {
         val wanted = normalizeUsername(username)
-        if (wanted.isEmpty()) return StakeParseResult(false, null, null)
-
-        // The overlay window is top-right and is captured by MediaProjection as well.
-        // Ignore its text so the overlay's own advice can never be parsed as table content.
         val visible = lines.filterNot { isOverlayLine(it, width, height) }
+        val names = seatNames(visible, height)
+        val detected = names.sortedBy { it.centerX }.map { it.text.trim() }.distinct().take(8)
+        if (wanted.isEmpty()) return notFound(detected)
 
-        val nameMatches = visible.filter { matchesUsername(it.text, wanted) }
-        if (nameMatches.isEmpty()) return StakeParseResult(false, null, null)
+        var best: OcrLine? = null
+        var bestDistance = Int.MAX_VALUE
+        for (line in names) {
+            val distance = usernameDistance(line.text, wanted)
+            if (distance < bestDistance) {
+                bestDistance = distance
+                best = line
+            }
+        }
+        val maxDistance = when {
+            wanted.length >= 8 -> 2
+            wanted.length >= 4 -> 1
+            else -> 0
+        }
 
-        var pill: OcrLine? = null
+        var chosen: OcrLine? = null
+        if (best != null && bestDistance <= maxDistance) {
+            chosen = best
+            lockedSeatX = best.centerX
+            lastMatchAt = now
+        } else if (lockedSeatX != null && now - lastMatchAt <= LOCK_MILLIS) {
+            val lockX = lockedSeatX!!
+            val near = names.minByOrNull { abs(it.centerX - lockX) }
+            if (near != null && abs(near.centerX - lockX) <= width * 0.055f) {
+                if (usernameDistance(near.text, wanted) <= maxDistance + 1) {
+                    chosen = near
+                    lockedSeatX = near.centerX
+                    lastMatchAt = now
+                } else {
+                    // Another name is at the locked seat: the user must have switched seats.
+                    lockedSeatX = null
+                    lastMatchAt = 0L
+                }
+            }
+            // If no name was read near the lock, keep using the locked x below.
+        } else if (lockedSeatX != null) {
+            lockedSeatX = null
+            lastMatchAt = 0L
+        }
+
+        val seatX = chosen?.centerX ?: lockedSeatX
+        if (seatX == null) return notFound(detected)
+
+        val seatIndex = seatIndexFor(seatX, width)
         var total: Int? = null
-        for (nameLine in nameMatches) {
-            val found = findTotalPill(visible, nameLine, width, height)
+        var pill: OcrLine? = null
+        var busted = false
+        if (chosen != null) {
+            val found = findTotalPill(visible, chosen, width, height)
             if (found != null) {
                 pill = found.first
                 total = found.second
-                break
+            } else if (findBustBadge(visible, chosen, width, height)) {
+                busted = true
+            }
+        } else {
+            val found = findPillNear(visible, lockedSeatX!!, width, height)
+            if (found != null) {
+                pill = found.first
+                total = found.second
             }
         }
         val dealer = pill?.let { findDealerUp(visible, it, width, height) }
-        return StakeParseResult(true, total, dealer)
+        val hand = if (total != null && pill != null && seatIndex >= 0) {
+            handRegion(pill, seatIndex, width, height)
+        } else null
+        return StakeParseResult(true, chosen?.text?.trim(), total, busted, dealer, seatIndex, hand, detected)
     }
 
-    /** True while the table shows the "next round is about to start" text. */
+    /** True while the table shows the "next round is about to start" text (between rounds). */
     fun isWaitingForNextRound(lines: List<OcrLine>, width: Int, height: Int): Boolean =
         lines.any { !isOverlayLine(it, width, height) && waitPattern.containsMatchIn(it.text) }
 
-    private fun isOverlayLine(line: OcrLine, width: Int, height: Int): Boolean =
-        line.centerY < height * 0.25f && line.centerX > width * 0.58f
+    private fun notFound(detected: List<String>) =
+        StakeParseResult(false, null, null, false, null, -1, null, detected)
+
+    private fun isOverlayLine(line: OcrLine, width: Int, height: Int): Boolean {
+        if (line.centerY < height * 0.25f && line.centerX > width * 0.58f) return true
+        // Belt and braces: never parse the text of our own overlay, even if the window layout
+        // changes (for example the long "recognised names" debug line wrapping).
+        return overlayMarkers.any { line.text.contains(it) }
+    }
+
+    private fun seatNames(lines: List<OcrLine>, height: Int): List<OcrLine> =
+        lines.filter { line ->
+            val y = line.centerY.toFloat() / height
+            if (y < 0.49f || y > 0.64f) return@filter false
+            val text = line.text.trim()
+            if (text.length !in 1..28) return@filter false
+            if (text.none { it.isLetter() }) return@filter false
+            if (text.any { it.code in 0x4E00..0x9FFF }) return@filter false
+            text.lowercase().replace(Regex("\\s+"), "") !in tableLabels
+        }
 
     private fun normalizeUsername(value: String): String =
-        value.trim().lowercase().replace(Regex("\\s+"), "")
+        value.trim().lowercase().filter { it.isLetterOrDigit() }
 
-    private fun matchesUsername(text: String, wanted: String): Boolean {
-        val normalized = normalizeUsername(text).trim('.', '…', ',', ':', '"')
-        if (normalized.isEmpty()) return false
-        if (normalized == wanted) return true
-        // Stake truncates long names with "...".
-        if (normalized.length >= 4 && wanted.startsWith(normalized)) return true
-        if (normalized.startsWith(wanted)) return true
-        // Tolerate a single OCR character slip in reasonably long names.
-        if (wanted.length >= 5 && abs(normalized.length - wanted.length) <= 1 &&
-            levenshtein(normalized, wanted) <= 1
-        ) return true
-        return false
+    private fun usernameDistance(text: String, wanted: String): Int {
+        val normalized = normalizeUsername(text)
+        if (normalized.isEmpty()) return Int.MAX_VALUE
+        if (normalized == wanted) return 0
+        if (normalized.length >= 4 && wanted.startsWith(normalized)) return 1 // truncated name
+        if (normalized.startsWith(wanted)) return 1
+        return levenshtein(normalized, wanted)
     }
 
     private fun findTotalPill(
@@ -96,6 +177,29 @@ object StakeTableParser {
         }.minByOrNull { it.third }?.let { it.first to it.second }
     }
 
+    private fun findBustBadge(lines: List<OcrLine>, nameLine: OcrLine, width: Int, height: Int): Boolean =
+        lines.any { line ->
+            val dx = abs(line.centerX - nameLine.centerX)
+            val dy = nameLine.top - line.bottom
+            dx <= width * 0.08f && dy >= -height * 0.015f && dy <= height * 0.06f &&
+                bustPattern.containsMatchIn(line.text)
+        }
+
+    private fun findPillNear(
+        lines: List<OcrLine>,
+        x: Int,
+        width: Int,
+        height: Int
+    ): Pair<OcrLine, Int>? {
+        return lines.mapNotNull { line ->
+            val value = parseTotalValue(line.text) ?: return@mapNotNull null
+            if (abs(line.centerX - x) > width * 0.055f) return@mapNotNull null
+            val y = line.centerY.toFloat() / height
+            if (y < 0.44f || y > 0.62f) return@mapNotNull null
+            Triple(line, value, abs(line.centerX - x))
+        }.minByOrNull { it.third }?.let { it.first to it.second }
+    }
+
     private fun findDealerUp(lines: List<OcrLine>, playerPill: OcrLine, width: Int, height: Int): Int? {
         return lines.mapNotNull { line ->
             val value = parseDealerValue(line.text) ?: return@mapNotNull null
@@ -106,6 +210,34 @@ object StakeTableParser {
             val score = abs(x - width * 0.333f) + abs(dy - height * 0.15f)
             Triple(line, value, score)
         }.minByOrNull { it.third }?.second
+    }
+
+    private fun seatIndexFor(x: Int, width: Int): Int {
+        val fraction = x.toFloat() / width
+        var best = -1
+        var bestDistance = Float.MAX_VALUE
+        for (i in seatXFractions.indices) {
+            val distance = abs(fraction - seatXFractions[i])
+            if (distance < bestDistance) {
+                bestDistance = distance
+                best = i
+            }
+        }
+        return if (bestDistance <= 0.06f) best else -1
+    }
+
+    private fun handRegion(pill: OcrLine, seatIndex: Int, width: Int, height: Int): HandRegion {
+        val scale = width / 1080f
+        // The centre shifts slightly up-left when a third card is dealt.
+        val cx = pill.centerX + (handDx[seatIndex] - 4f) * scale
+        val cy = pill.centerY + (handDy[seatIndex] - 6f) * scale
+        val halfW = 68f * scale
+        val halfH = 70f * scale
+        val left = maxOf(0, (cx - halfW).toInt())
+        val top = maxOf(0, (cy - halfH).toInt())
+        val right = minOf(width, (cx + halfW).toInt())
+        val bottom = minOf(height, (cy + halfH).toInt())
+        return HandRegion(left, top, right, bottom)
     }
 
     private fun parseTotalValue(text: String): Int? {
@@ -163,5 +295,23 @@ object StakeTableParser {
             current = swap
         }
         return previous[b.length]
+    }
+
+    private companion object {
+        const val LOCK_MILLIS = 20_000L
+        val waitPattern = Regex("下一局|即将开始")
+        val bustPattern = Regex("(?i)bust|\\*|★|☆|✳|✦|✧|✺|✹")
+        val tableLabels = setOf(
+            "bet", "behind", "betbehind", "pairs", "perfectpairs", "perfect",
+            "speed", "blackjack", "dealer", "muststand", "pays", "21+3"
+        )
+        val overlayMarkers = listOf(
+            "BLACKJACK AI", "识别到：", "识别到:", "未找到您的座位", "已定位座位",
+            "等待庄家", "等待发牌", "注：未识别", "本轮已结束", "本轮结果", "定位："
+        )
+        val seatXFractions = floatArrayOf(0.101f, 0.216f, 0.350f, 0.497f, 0.643f, 0.777f, 0.897f)
+        // Offsets (at 1080x2340) from the seat's total pill to the centre of its cards.
+        val handDx = floatArrayOf(146f, 95f, 55f, 3f, -15f, -81f, -126f)
+        val handDy = floatArrayOf(-169f, -179f, -186f, -198f, -188f, -176f, -168f)
     }
 }

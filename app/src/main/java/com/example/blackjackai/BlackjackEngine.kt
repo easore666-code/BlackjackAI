@@ -1,38 +1,110 @@
 package com.example.blackjackai
 
-/** Basic-strategy helper for a common multi-deck blackjack table. */
+/**
+ * Basic strategy for an 8-deck, dealer-stands-on-soft-17, double-after-split table
+ * (blackjack pays 3:2, double on any two cards, splits allowed, no surrender).
+ *
+ * This follows the standard 8D S17 DAS chart. Pairs are returned as SPLIT; play after a
+ * split is not modelled. The `probability` field is only a legacy UI label, not a real
+ * probability, and is no longer shown to the user.
+ */
 object BlackjackEngine {
     data class Advice(val action: String, val reason: String, val probability: Int)
 
     fun handValue(cards: List<Int>): Pair<Int, Boolean> {
         var total = cards.sum()
         var aces = cards.count { it == 1 }
-        while (total + 10 <= 21 && aces > 0) {
+        var soft = false
+        while (aces > 0 && total + 10 <= 21) {
             total += 10
             aces--
+            soft = true
         }
-        return total to (cards.contains(1) && total <= 21)
+        return total to soft
     }
 
     fun advise(player: List<Int>, dealerUp: Int): Advice {
-        // For strategy decisions an ace up card counts as 11; accept both 1 and 11.
         val up = if (dealerUp == 1) 11 else dealerUp
         if (player.isEmpty() || up !in 2..11) return Advice("输入牌面", "请输入玩家牌和庄家明牌", 0)
+        if (player.any { it !in 1..10 }) {
+            return Advice("输入牌面", "牌值只能是 1-10（A=1，J/Q/K=10）", 0)
+        }
         val (total, soft) = handValue(player)
         if (total > 21) return Advice("爆牌", "玩家点数为 $total", 0)
-        if (player.size == 2 && total == 21) return Advice("BLACKJACK", "两张牌 21 点", 100)
+
+        val twoCards = player.size == 2
+        if (twoCards && total == 21) return Advice("BLACKJACK", "两张牌 21 点", 100)
+
+        if (twoCards && player[0] == player[1]) {
+            val pair = pairAction(player[0], up)
+            if (pair != null) {
+                return Advice(pair, "对子 ${rankLabel(player[0])}，对庄家 ${upLabel(up)}", confidence(pair))
+            }
+        }
+
+        val action = if (soft) softAction(total, up, twoCards) else hardAction(total, up, twoCards)
+        return Advice(action, "玩家 ${if (soft) "软" else "硬"} $total，对庄家 ${upLabel(up)}", confidence(action))
+    }
+
+    private fun pairAction(rank: Int, up: Int): String? = when (rank) {
+        1 -> "SPLIT" // A,A
+        2, 3 -> if (up in 2..7) "SPLIT" else "HIT"
+        4 -> if (up in 5..6) "SPLIT" else "HIT"
+        5 -> null // treat 5,5 as hard 10 (double if allowed, otherwise hit)
+        6 -> if (up in 2..6) "SPLIT" else "HIT"
+        7 -> if (up in 2..7) "SPLIT" else "HIT"
+        8 -> "SPLIT"
+        9 -> if (up in 2..6 || up == 8 || up == 9) "SPLIT" else "STAND"
+        10 -> "STAND"
+        else -> null
+    }
+
+    private fun hardAction(total: Int, up: Int, twoCards: Boolean): String {
         val action = when {
-            soft && total <= 17 -> if (up in 3..6 && total >= 15) "DOUBLE" else "HIT"
             total <= 8 -> "HIT"
             total == 9 -> if (up in 3..6) "DOUBLE" else "HIT"
-            total == 10 -> if (up <= 9) "DOUBLE" else "HIT"
-            total == 11 -> "DOUBLE"
+            total == 10 -> if (up in 2..9) "DOUBLE" else "HIT"
+            total == 11 -> if (up in 2..10) "DOUBLE" else "HIT"
             total == 12 -> if (up in 4..6) "STAND" else "HIT"
             total in 13..16 -> if (up in 2..6) "STAND" else "HIT"
             else -> "STAND"
         }
-        val confidence = when (action) { "STAND" -> 78; "DOUBLE" -> 72; else -> 68 }
-        val upLabel = if (up == 11) "A" else up.toString()
-        return Advice(action, "玩家 ${if (soft) "软" else "硬"} $total，对庄家 $upLabel", confidence)
+        return if (action == "DOUBLE" && !twoCards) "HIT" else action
+    }
+
+    private fun softAction(total: Int, up: Int, twoCards: Boolean): String {
+        return when (total) {
+            13, 14 -> when {
+                up in 5..6 -> if (twoCards) "DOUBLE" else "HIT"
+                else -> "HIT"
+            }
+            15, 16 -> when {
+                up in 4..6 -> if (twoCards) "DOUBLE" else "HIT"
+                else -> "HIT"
+            }
+            17 -> when {
+                up in 3..6 -> if (twoCards) "DOUBLE" else "HIT"
+                else -> "HIT"
+            }
+            18 -> when {
+                up == 2 || up == 7 || up == 8 -> "STAND"
+                up in 3..6 -> if (twoCards) "DOUBLE" else "STAND"
+                else -> "HIT"
+            }
+            else -> "STAND" // soft 19, 20, 21
+        }
+    }
+
+    private fun rankLabel(value: Int): String = if (value == 1) "A" else value.toString()
+
+    private fun upLabel(up: Int): String = if (up == 11) "A" else up.toString()
+
+    private fun confidence(action: String): Int = when (action) {
+        "BLACKJACK" -> 100
+        "STAND" -> 78
+        "DOUBLE" -> 72
+        "SPLIT" -> 70
+        "爆牌" -> 0
+        else -> 68
     }
 }

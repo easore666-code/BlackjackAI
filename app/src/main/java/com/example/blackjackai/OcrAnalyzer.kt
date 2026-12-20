@@ -5,8 +5,8 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 
-/** Lightweight on-device OCR wrapper that also exposes the line bounding boxes. */
-class OcrAnalyzer(private val onResult: (String, List<OcrLine>) -> Unit) {
+/** Lightweight on-device OCR wrapper that exposes line boxes and hands the bitmap to the callback. */
+class OcrAnalyzer(private val onResult: (String, List<OcrLine>, Bitmap) -> Unit) {
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
     fun analyze(bitmap: Bitmap) {
@@ -18,10 +18,9 @@ class OcrAnalyzer(private val onResult: (String, List<OcrLine>) -> Unit) {
                         OcrLine(line.text, box.left, box.top, box.right, box.bottom)
                     }
                 }
-                onResult(result.text, lines)
+                onResult(result.text, lines, bitmap)
             }
-            .addOnFailureListener { onResult("", emptyList()) }
-            .addOnCompleteListener { bitmap.recycle() }
+            .addOnFailureListener { onResult("", emptyList(), bitmap) }
     }
 
     fun close() = recognizer.close()
