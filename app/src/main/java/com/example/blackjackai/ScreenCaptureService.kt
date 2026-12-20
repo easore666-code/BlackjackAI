@@ -7,7 +7,6 @@ import android.app.Service
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.graphics.Bitmap
-import android.graphics.Rect
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -92,6 +91,6 @@ class ScreenCaptureService : Service() {
         val bitmap = Bitmap.createBitmap(image.width + rowPadding / pixelStride, image.height, Bitmap.Config.ARGB_8888)
         val buffer: ByteBuffer = plane.buffer
         bitmap.copyPixelsFromBuffer(buffer)
-        return Bitmap.createBitmap(bitmap, Rect(0, 0, image.width, image.height), null, false).also { bitmap.recycle() }
+        return Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height).also { bitmap.recycle() }
     }
 }
