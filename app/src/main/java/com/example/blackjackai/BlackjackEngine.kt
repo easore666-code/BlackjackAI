@@ -15,21 +15,24 @@ object BlackjackEngine {
     }
 
     fun advise(player: List<Int>, dealerUp: Int): Advice {
-        if (player.isEmpty() || dealerUp !in 1..10) return Advice("输入牌面", "请输入玩家牌和庄家明牌", 0)
+        // For strategy decisions an ace up card counts as 11; accept both 1 and 11.
+        val up = if (dealerUp == 1) 11 else dealerUp
+        if (player.isEmpty() || up !in 2..11) return Advice("输入牌面", "请输入玩家牌和庄家明牌", 0)
         val (total, soft) = handValue(player)
         if (total > 21) return Advice("爆牌", "玩家点数为 $total", 0)
         if (player.size == 2 && total == 21) return Advice("BLACKJACK", "两张牌 21 点", 100)
         val action = when {
-            soft && total <= 17 -> if (dealerUp in 3..6 && total >= 15) "DOUBLE" else "HIT"
+            soft && total <= 17 -> if (up in 3..6 && total >= 15) "DOUBLE" else "HIT"
             total <= 8 -> "HIT"
-            total == 9 -> if (dealerUp in 3..6) "DOUBLE" else "HIT"
-            total == 10 -> if (dealerUp <= 9) "DOUBLE" else "HIT"
+            total == 9 -> if (up in 3..6) "DOUBLE" else "HIT"
+            total == 10 -> if (up <= 9) "DOUBLE" else "HIT"
             total == 11 -> "DOUBLE"
-            total == 12 -> if (dealerUp in 4..6) "STAND" else "HIT"
-            total in 13..16 -> if (dealerUp in 2..6) "STAND" else "HIT"
+            total == 12 -> if (up in 4..6) "STAND" else "HIT"
+            total in 13..16 -> if (up in 2..6) "STAND" else "HIT"
             else -> "STAND"
         }
         val confidence = when (action) { "STAND" -> 78; "DOUBLE" -> 72; else -> 68 }
-        return Advice(action, "玩家 ${if (soft) "软" else "硬"} $total，对庄家 $dealerUp", confidence)
+        val upLabel = if (up == 11) "A" else up.toString()
+        return Advice(action, "玩家 ${if (soft) "软" else "硬"} $total，对庄家 $upLabel", confidence)
     }
 }

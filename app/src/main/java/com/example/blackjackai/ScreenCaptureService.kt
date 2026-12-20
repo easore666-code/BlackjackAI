@@ -12,6 +12,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import java.nio.ByteBuffer
@@ -61,11 +62,27 @@ class ScreenCaptureService : Service() {
         reader = ImageReader.newInstance(metrics.widthPixels, metrics.heightPixels, PixelFormat.RGBA_8888, 2)
         mediaProjection.createVirtualDisplay("BlackjackAI", metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
             0, reader?.surface, null, null)
-        analyzer = OcrAnalyzer { text, cards ->
-            sendBroadcast(Intent(ACTION_OCR_RESULT).apply {
-                putExtra(EXTRA_OCR_TEXT, text)
-                putExtra(EXTRA_OCR_CARDS, cards.toIntArray())
-            })
+        // Bring up the advice overlay automatically when the user already granted overlay access.
+        if (Settings.canDrawOverlays(this)) {
+            try {
+                startService(Intent(this, OverlayService::class.java))
+            } catch (_: Exception) {
+                // The overlay can still be started manually from the main screen.
+            }
+        }
+        analyzer = OcrAnalyzer { text, lines ->
+            // Don't let the app's own UI (when the user switches back to check the result)
+            // overwrite the last table reading.
+            if (!isOwnAppScreen(lines)) {
+                val username = Prefs.stakeUsername(this@ScreenCaptureService)
+                val parsed = StakeTableParser.parse(lines, username, metrics.widthPixels, metrics.heightPixels)
+                sendBroadcast(Intent(ACTION_OCR_RESULT).setPackage(packageName).apply {
+                    putExtra(EXTRA_OCR_TEXT, text)
+                    putExtra(EXTRA_OVERLAY_TEXT, buildOverlayText(username, parsed))
+                    putExtra(EXTRA_PLAYER_TOTAL, parsed.playerTotal ?: 0)
+                    putExtra(EXTRA_DEALER_UP, parsed.dealerUp ?: 0)
+                })
+            }
         }
         reader?.setOnImageAvailableListener({ source ->
             val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
@@ -97,6 +114,30 @@ class ScreenCaptureService : Service() {
         lastAnalyzeAt = 0L
     }
 
+    private fun isOwnAppScreen(lines: List<OcrLine>): Boolean = lines.any {
+        it.text.contains("实时分析仪表盘") || it.text.contains("授权屏幕采集") ||
+            it.text.contains("Stake 用户名") || it.text.contains("分析策略")
+    }
+
+    private fun buildOverlayText(username: String, parsed: StakeParseResult): String {
+        if (username.isBlank()) return "BLACKJACK AI\n请先在 App 填写 Stake 用户名"
+        if (!parsed.usernameFound) return "BLACKJACK AI\n未找到您的座位：$username"
+        val total = parsed.playerTotal ?: return "BLACKJACK AI\n已定位座位，等待发牌…"
+        val dealer = parsed.dealerUp ?: return "BLACKJACK AI\n庄家 ？｜我 $total\n等待庄家明牌…"
+        val advice = BlackjackEngine.advise(listOf(total), dealer)
+        return "BLACKJACK AI\n庄家 ${dealerLabel(dealer)} ｜ 我 $total\n建议：${adviceLabel(advice.action)}\n注：未区分软牌/对子"
+    }
+
+    private fun dealerLabel(value: Int): String = if (value == 1) "A" else value.toString()
+
+    private fun adviceLabel(action: String): String = when (action) {
+        "HIT" -> "要牌 HIT"
+        "STAND" -> "停牌 STAND"
+        "DOUBLE" -> "加倍 DOUBLE"
+        "BLACKJACK" -> "BLACKJACK"
+        else -> action
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun createChannel() {
@@ -110,7 +151,9 @@ class ScreenCaptureService : Service() {
     companion object {
         const val ACTION_OCR_RESULT = "com.example.blackjackai.OCR_RESULT"
         const val EXTRA_OCR_TEXT = "ocr_text"
-        const val EXTRA_OCR_CARDS = "ocr_cards"
+        const val EXTRA_OVERLAY_TEXT = "overlay_text"
+        const val EXTRA_PLAYER_TOTAL = "player_total"
+        const val EXTRA_DEALER_UP = "dealer_up"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "projection_data"
         private const val CHANNEL = "blackjack_capture"
