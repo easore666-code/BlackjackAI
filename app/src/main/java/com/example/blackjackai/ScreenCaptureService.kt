@@ -293,7 +293,9 @@ class ScreenCaptureService : Service() {
                     if (draft != null) finalizeRound()
                     activeRound = RoundDraft(now, now, parsed.seatIndex, cardLabel, total, dealer, advice.action)
                 } else {
-                    if (cardLabel.isNotEmpty()) draft.cards = cardLabel
+                    // Keep the latest snapshot only: if the total changed (a hit) and the new
+                    // cards are not readable, don't pair the old cards with the new total.
+                    draft.cards = cardLabel
                     draft.total = total
                     draft.dealerUp = dealer
                     draft.advice = advice.action

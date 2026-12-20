@@ -152,6 +152,25 @@ class StakeTableTrackerTest {
     }
 
     @Test
+    fun videoFrameEndToEndGivesTheRightAdvice() {
+        // Mirrors the recording: seat Matiaslie2001 shows 16, dealer shows 6, and the
+        // cards are Q-hearts + 6-hearts (an upside-down 6 corner may be read as 9).
+        val tracker = StakeTableTracker()
+        val parsed = tracker.parse(tableFrame(), "Matiaslie2001", 1080, 2340, 1000L)
+        val handLines = listOf(
+            l("BLACKJACK PAYS 3 TO 2", 230, 993, 850, 1028),
+            l("Dealer must stand on 17 and must draw to 16", 150, 1030, 930, 1055),
+            l("Q♥", 540, 1050, 573, 1080),
+            l("6♥", 512, 1088, 535, 1112),
+            l("9", 500, 1085, 525, 1110) // upside-down 6 corner
+        )
+        val ranks = HandCardParser.extractRanks(handLines)
+        val hand = HandCardParser.findHand(ranks, parsed.playerTotal!!)
+        assertEquals(setOf("Q", "6"), hand?.toSet())
+        assertEquals("STAND", BlackjackEngine.advise(HandCardParser.toValues(hand!!), parsed.dealerUp!!).action)
+    }
+
+    @Test
     fun waitingTextIsRecognized() {
         val tracker = StakeTableTracker()
         assertTrue(tracker.isWaitingForNextRound(tableFrame(), 1080, 2340))
