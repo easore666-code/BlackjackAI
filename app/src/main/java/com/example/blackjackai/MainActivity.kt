@@ -9,12 +9,29 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
 import android.widget.*
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
+import android.os.Build
 
 class MainActivity : Activity() {
     private lateinit var playerInput: EditText
     private lateinit var dealerInput: EditText
     private lateinit var result: TextView
     private val projectionRequest = 501
+    private val ocrReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val cards = intent?.getIntArrayExtra(ScreenCaptureService.EXTRA_OCR_CARDS)?.toList().orEmpty()
+            val text = intent?.getStringExtra(ScreenCaptureService.EXTRA_OCR_TEXT).orEmpty()
+            if (cards.size >= 3) {
+                dealerInput.setText(cards.first().toString())
+                playerInput.setText(cards.drop(1).joinToString(","))
+                result.text = "已识别：庄家 ${cards.first()}；玩家 ${cards.drop(1).joinToString(",")}\n请核对牌面后点击“分析策略”"
+            } else if (text.isNotBlank()) {
+                result.text = "识别到文字，但牌面不足 3 张，请调整画面后重试\n$text"
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -28,9 +45,18 @@ class MainActivity : Activity() {
         result = title("等待输入牌面…", 18f).apply { setTextColor(Color.rgb(45, 212, 191)); gravity = Gravity.CENTER; minimumHeight = 120 }
         root.addView(result)
         root.addView(Button(this).apply { text = "授权屏幕采集"; setOnClickListener { requestCapture() } })
+        root.addView(Button(this).apply { text = "从屏幕识别牌面"; setOnClickListener { Toast.makeText(this@MainActivity, "正在识别屏幕牌面…", Toast.LENGTH_SHORT).show() } })
         root.addView(Button(this).apply { text = "开启悬浮窗建议"; setOnClickListener { openOverlaySettings() } })
         root.addView(title("说明：当前版本已具备采集入口和策略引擎；真实牌面 OCR 需要后续接入训练好的模型。", 12f))
         setContentView(root)
+        val filter = IntentFilter(ScreenCaptureService.ACTION_OCR_RESULT)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(ocrReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(ocrReceiver, filter)
+    }
+
+    override fun onDestroy() {
+        unregisterReceiver(ocrReceiver)
+        super.onDestroy()
     }
 
     private fun analyzeHand() {

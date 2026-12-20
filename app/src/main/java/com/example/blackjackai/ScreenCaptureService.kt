@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.graphics.PixelFormat
+import android.graphics.Bitmap
+import android.graphics.Rect
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -13,10 +15,13 @@ import android.os.Build
 import android.os.IBinder
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import java.nio.ByteBuffer
 
 class ScreenCaptureService : Service() {
     private var projection: MediaProjection? = null
     private var reader: ImageReader? = null
+    private var analyzer: OcrAnalyzer? = null
+    private var lastAnalyzeAt = 0L
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createChannel()
@@ -35,12 +40,28 @@ class ScreenCaptureService : Service() {
         reader = ImageReader.newInstance(metrics.widthPixels, metrics.heightPixels, PixelFormat.RGBA_8888, 2)
         projection?.createVirtualDisplay("BlackjackAI", metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
             0, reader?.surface, null, null)
-        reader?.setOnImageAvailableListener({ image -> image.acquireLatestImage()?.close() }, null)
+        analyzer = OcrAnalyzer { text, cards ->
+            sendBroadcast(Intent(ACTION_OCR_RESULT).apply {
+                putExtra(EXTRA_OCR_TEXT, text)
+                putExtra(EXTRA_OCR_CARDS, cards.toIntArray())
+            })
+        }
+        reader?.setOnImageAvailableListener({ source ->
+            val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
+            try {
+                val now = System.currentTimeMillis()
+                if (now - lastAnalyzeAt >= 900L) {
+                    lastAnalyzeAt = now
+                    imageToBitmap(image)?.let { bitmap -> analyzer?.analyze(bitmap) }
+                }
+            } finally { image.close() }
+        }, null)
         return START_STICKY
     }
 
     override fun onDestroy() {
         reader?.close()
+        analyzer?.close()
         projection?.stop()
         super.onDestroy()
     }
@@ -56,8 +77,21 @@ class ScreenCaptureService : Service() {
     }
 
     companion object {
+        const val ACTION_OCR_RESULT = "com.example.blackjackai.OCR_RESULT"
+        const val EXTRA_OCR_TEXT = "ocr_text"
+        const val EXTRA_OCR_CARDS = "ocr_cards"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "projection_data"
         private const val CHANNEL = "blackjack_capture"
+    }
+
+    private fun imageToBitmap(image: android.media.Image): Bitmap? {
+        val plane = image.planes.firstOrNull() ?: return null
+        val pixelStride = plane.pixelStride
+        val rowPadding = plane.rowStride - pixelStride * image.width
+        val bitmap = Bitmap.createBitmap(image.width + rowPadding / pixelStride, image.height, Bitmap.Config.ARGB_8888)
+        val buffer: ByteBuffer = plane.buffer
+        bitmap.copyPixelsFromBuffer(buffer)
+        return Bitmap.createBitmap(bitmap, Rect(0, 0, image.width, image.height), null, false).also { bitmap.recycle() }
     }
 }
