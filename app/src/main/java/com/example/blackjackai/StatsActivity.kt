@@ -33,7 +33,13 @@ class StatsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        AppUiState.foreground = true
         refresh()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        AppUiState.foreground = false
     }
 
     private fun refresh() {

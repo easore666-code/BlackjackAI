@@ -129,9 +129,9 @@ class ScreenCaptureService : Service() {
     }
 
     private fun processFrame(text: String, lines: List<OcrLine>, bitmap: Bitmap) {
-        // Don't let the app's own UI (when the user switches back to check the result)
-        // overwrite the last table reading.
-        if (isOwnAppScreen(lines)) return
+        // Don't let the app's own UI (when the user switches back to check the result or the
+        // statistics) overwrite the last table reading.
+        if (AppUiState.foreground || isOwnAppScreen(lines)) return
         val now = System.currentTimeMillis()
         val username = Prefs.stakeUsername(this)
         val parsed = tracker?.parse(lines, username, bitmap.width, bitmap.height, now) ?: return

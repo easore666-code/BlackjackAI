@@ -130,11 +130,13 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        AppUiState.foreground = true
         refreshStatsSummary()
     }
 
     override fun onPause() {
         super.onPause()
+        AppUiState.foreground = false
         if (::usernameInput.isInitialized) Prefs.setStakeUsername(this, usernameInput.text.toString())
     }
 
