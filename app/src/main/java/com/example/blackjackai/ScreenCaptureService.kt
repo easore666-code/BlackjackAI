@@ -79,8 +79,14 @@ class ScreenCaptureService : Service() {
         (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(metrics)
         reader = ImageReader.newInstance(metrics.widthPixels, metrics.heightPixels, PixelFormat.RGBA_8888, 2)
         mediaProjection.createVirtualDisplay(
-            "BlackjackAI", metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
-            0, reader?.surface, null, null
+            "BlackjackAI",
+            metrics.widthPixels,
+            metrics.heightPixels,
+            metrics.densityDpi,
+            0,
+            reader?.surface,
+            null,
+            null
         )
         if (Settings.canDrawOverlays(this)) {
             try {
@@ -279,10 +285,12 @@ class ScreenCaptureService : Service() {
                     val results = ProbEngine.evaluate(values, dealer, shoe.snapshot())
                     val best = results.firstOrNull()
                     if (best != null) {
+                        val winPct = (best.winRate * 100).toInt()
+                        val evStr = String.format("%.2f", best.ev)
                         BlackjackEngine.Advice(
                             action = best.action,
-                            reason = "胜率${(best.winRate * 100).toInt()}% EV ${"%.2f".format(best.ev)}",
-                            probability = (best.winRate * 100).toInt()
+                            reason = "胜率" + winPct + "% EV " + evStr,
+                            probability = winPct
                         )
                     } else {
                         BlackjackEngine.advise(values, dealer)
@@ -337,7 +345,9 @@ class ScreenCaptureService : Service() {
         } else if (lastSeatFoundAt > 0 && now - lastSeatFoundAt < 2500) {
             return
         }
-        if (pendingSettleId > 0 && !RoundStore.isPending(this, pendingSettleId)) pendingSettleId = -1L
+        if (pendingSettleId > 0 && !RoundStore.isPending(this, pendingSettleId)) {
+            pendingSettleId = -1L
+        }
         val overlay = buildOverlayText(frame.username, frame.parsed, cards)
         Diag.update(summary = buildSummary(frame.parsed, cards))
         sendBroadcast(Intent(ACTION_OCR_RESULT).setPackage(packageName).apply {
@@ -356,46 +366,57 @@ class ScreenCaptureService : Service() {
         val advice = if (total != null && dealer != null) {
             if (cards != null) {
                 val results = ProbEngine.evaluate(HandCardParser.toValues(cards), dealer, shoe.snapshot())
-                results.firstOrNull()?.action ?: BlackjackEngine.advise(HandCardParser.toValues(cards), dealer).action
+                results.firstOrNull()?.action
+                    ?: BlackjackEngine.advise(HandCardParser.toValues(cards), dealer).action
             } else {
                 BlackjackEngine.adviseTotal(total, dealer).action
             }
-        } else "—"
-        return "座位=$seat（索引 \( {parsed.seatIndex}） 庄家= \){Labels.dealer(dealer ?: 0)} 我=${total ?: "—"} " +
-            "牌面=${cards?.let { HandCardParser.label(it) } ?: "未识别"} 建议=\( advice 待结算= \){pendingSettleId > 0}"
+        } else {
+            "—"
+        }
+        return "座位=" + seat + "（索引 " + parsed.seatIndex + "） 庄家=" +
+            Labels.dealer(dealer ?: 0) + " 我=" + (total ?: "—") +
+            " 牌面=" + (cards?.let { HandCardParser.label(it) } ?: "未识别") +
+            " 建议=" + advice + " 待结算=" + (pendingSettleId > 0)
     }
 
     private fun buildOverlayText(username: String, parsed: StakeParseResult, cards: List<String>?): String {
-        if (username.isBlank()) return "BLACKJACK AI\n请先在 App 填写 Stake 用户名"
+        if (username.isBlank()) {
+            return "BLACKJACK AI\n请先在 App 填写 Stake 用户名"
+        }
         if (!parsed.seatFound) {
             val names = parsed.detectedNames.joinToString(" / ")
             return if (names.isEmpty()) {
-                "BLACKJACK AI\n未找到您的座位：$username\n（未读到座位名）"
+                "BLACKJACK AI\n未找到您的座位：" + username + "\n（未读到座位名）"
             } else {
-                "BLACKJACK AI\n未找到您的座位：$username\n识别到：$names"
+                "BLACKJACK AI\n未找到您的座位：" + username + "\n识别到：" + names
             }
         }
         val seat = parsed.seatName ?: username
-        val title = "BLACKJACK AI · $seat"
+        val title = "BLACKJACK AI · " + seat
         if (parsed.busted) {
             val dealerText = parsed.dealerUp?.let { Labels.dealer(it) }
             return if (dealerText != null) {
-                "$title\n庄家 $dealerText ｜ 我 爆牌"
+                title + "\n庄家 " + dealerText + " ｜ 我 爆牌"
             } else {
-                "$title\n本轮结果：爆牌"
+                title + "\n本轮结果：爆牌"
             }
         }
         val total = parsed.playerTotal
         if (total == null) {
-            return "$title\n等待发牌…"
+            return title + "\n等待发牌…"
         }
         val dealer = parsed.dealerUp
-        val handText = if (cards != null) "我 ${HandCardParser.label(cards)} = $total" else "我 $total"
+        val handText = if (cards != null) {
+            "我 " + HandCardParser.label(cards) + " = " + total
+        } else {
+            "我 " + total
+        }
         if (dealer == null) {
-            return "$title\n$handText\n等待庄家明牌…"
+            return title + "\n" + handText + "\n等待庄家明牌…"
         }
 
-        // ===== 真实概率计算 =====
+        // 真实概率计算
         val values = cards?.let { HandCardParser.toValues(it) }
         if (values != null) {
             val results = ProbEngine.evaluate(values, dealer, shoe.snapshot())
@@ -403,11 +424,11 @@ class ScreenCaptureService : Service() {
             if (best != null) {
                 val winPct = (best.winRate * 100).toInt()
                 val bustPct = (best.bustRate * 100).toInt()
-                val evText = "%.2f".format(best.ev)
+                val evStr = String.format("%.2f", best.ev)
                 val insurance = if (dealer == 1) "\n保险：不买" else ""
-                return "$title\n庄家 ${Labels.dealer(dealer)} ｜ $handText\n" +
-                    "建议：${Labels.advice(best.action)}\n" +
-                    "胜率 ${winPct}%  爆牌 ${bustPct}%  EV $evText$insurance"
+                return title + "\n庄家 " + Labels.dealer(dealer) + " ｜ " + handText + "\n" +
+                    "建议：" + Labels.advice(best.action) + "\n" +
+                    "胜率 " + winPct + "%  爆牌 " + bustPct + "%  EV " + evStr + insurance
             }
         }
 
@@ -417,9 +438,14 @@ class ScreenCaptureService : Service() {
         } else {
             BlackjackEngine.adviseTotal(total, dealer)
         }
-        val insurance = if (BlackjackEngine.insuranceNote(dealer) != null) "\n保险：不买（基本策略）" else ""
+        val insurance = if (BlackjackEngine.insuranceNote(dealer) != null) {
+            "\n保险：不买（基本策略）"
+        } else {
+            ""
+        }
         val note = if (cards == null) "\n注：未识别牌面，按硬牌计算" else ""
-        return "$title\n庄家 ${Labels.dealer(dealer)} ｜ \( handText\n建议： \){Labels.advice(advice.action)}$insurance$note"
+        return title + "\n庄家 " + Labels.dealer(dealer) + " ｜ " + handText + "\n" +
+            "建议：" + Labels.advice(advice.action) + insurance + note
     }
 
     private fun isOwnAppScreen(lines: List<OcrLine>): Boolean = lines.any {
@@ -442,7 +468,12 @@ class ScreenCaptureService : Service() {
             val width = region.width.coerceIn(1, bitmap.width - left)
             val height = region.height.coerceIn(1, bitmap.height - top)
             val crop = Bitmap.createBitmap(bitmap, left, top, width, height)
-            val base = Bitmap.createScaledBitmap(crop, (width * 2.4f).toInt(), (height * 2.4f).toInt(), true)
+            val base = Bitmap.createScaledBitmap(
+                crop,
+                (width * 2.4f).toInt(),
+                (height * 2.4f).toInt(),
+                true
+            )
             if (base !== crop) crop.recycle()
             HandRequest(key, mutableListOf(base, rotateBitmap(base, 20f), rotateBitmap(base, -20f)))
         } catch (_: Exception) {
@@ -455,7 +486,11 @@ class ScreenCaptureService : Service() {
         matrix.postRotate(degrees)
         val bounds = RectF(0f, 0f, source.width.toFloat(), source.height.toFloat())
         matrix.mapRect(bounds)
-        val rotated = Bitmap.createBitmap(bounds.width().toInt(), bounds.height().toInt(), Bitmap.Config.ARGB_8888)
+        val rotated = Bitmap.createBitmap(
+            bounds.width().toInt(),
+            bounds.height().toInt(),
+            Bitmap.Config.ARGB_8888
+        )
         val canvas = Canvas(rotated)
         matrix.postTranslate(-bounds.left, -bounds.top)
         canvas.drawBitmap(source, matrix, null)
