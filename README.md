@@ -29,7 +29,7 @@ Android 端屏幕识别 + 基本策略 + 战绩统计。所有 OCR 与计算都�
 
 ## 构建 / 测试
 
-- GitHub Actions：push `main` 后运行 `gradle assembleDebug`。`assembleDebug` 依赖 `testDebugUnitTest`，因此策略、牌面解析、桌台定位和战绩统计的 JUnit 测试也会一起运行（32 个用例）。
+- GitHub Actions：push `main` 后运行 `gradle assembleDebug`。`assembleDebug` 依赖 `testDebugUnitTest`，因此策略、牌面解析、桌台定位和战绩统计的 JUnit 测试也会一起运行（33 个用例）。
 - 测试：`BlackjackEngineTest`、`HandCardParserTest`、`StakeTableTrackerTest`、`RoundStatsTest`。
 - 本地构建需要 JDK 17 与 Android SDK。
 
