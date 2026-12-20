@@ -21,6 +21,7 @@ import android.view.WindowManager
 import java.nio.ByteBuffer
 
 class ScreenCaptureService : Service() {
+    private val shoe = ShoeTracker()
     private var projection: MediaProjection? = null
     private var reader: ImageReader? = null
     private var analyzer: OcrAnalyzer? = null
@@ -44,13 +45,8 @@ class ScreenCaptureService : Service() {
     private var handMissingSince = 0L
     private var pendingSettleId = -1L
 
-    // Android 14+ (targetSdk 34+) requires a registered MediaProjection.Callback before
-    // createVirtualDisplay(). Without it the system throws IllegalStateException and the
-    // capture service crashes as soon as the user grants screen capture.
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            // The user or the system ended screen sharing (a system screen recorder starting
-            // also stops this projection: Android allows only one active projection).
             broadcastCaptureState(false)
             stopSelf()
         }
@@ -71,7 +67,6 @@ class ScreenCaptureService : Service() {
             return START_NOT_STICKY
         }
         val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        // Stop any previous capture session before starting a new one.
         releaseCapture()
         val mediaProjection = manager.getMediaProjection(resultCode, data)
         if (mediaProjection == null) {
@@ -83,14 +78,14 @@ class ScreenCaptureService : Service() {
         val metrics = DisplayMetrics()
         (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(metrics)
         reader = ImageReader.newInstance(metrics.widthPixels, metrics.heightPixels, PixelFormat.RGBA_8888, 2)
-        mediaProjection.createVirtualDisplay("BlackjackAI", metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
-            0, reader?.surface, null, null)
-        // Bring up the advice overlay automatically when the user already granted overlay access.
+        mediaProjection.createVirtualDisplay(
+            "BlackjackAI", metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
+            0, reader?.surface, null, null
+        )
         if (Settings.canDrawOverlays(this)) {
             try {
                 startService(Intent(this, OverlayService::class.java))
             } catch (_: Exception) {
-                // The overlay can still be started manually from the main screen.
             }
         }
         tracker = StakeTableTracker()
@@ -116,7 +111,9 @@ class ScreenCaptureService : Service() {
                     lastAnalyzeAt = now
                     imageToBitmap(image)?.let { bitmap -> analyzer?.analyze(bitmap) }
                 }
-            } finally { image.close() }
+            } finally {
+                image.close()
+            }
         }, null)
         broadcastCaptureState(true)
         return START_NOT_STICKY
@@ -129,8 +126,6 @@ class ScreenCaptureService : Service() {
     }
 
     private fun processFrame(text: String, lines: List<OcrLine>, bitmap: Bitmap) {
-        // Don't let the app's own UI (when the user switches back to check the result or the
-        // statistics) overwrite the last table reading.
         if (AppUiState.foreground || isOwnAppScreen(lines)) return
         val now = System.currentTimeMillis()
         val username = Prefs.stakeUsername(this)
@@ -143,8 +138,6 @@ class ScreenCaptureService : Service() {
         val canReadHand = parsed.seatFound && total != null && dealer != null && region != null
         val frameKey = if (canReadHand) "${parsed.seatIndex}|$total|$dealer" else null
 
-        // Fast path: card ranks that ML Kit already read in the full screenshot inside the
-        // hand region. This avoids a second OCR pass when the full pass is good enough.
         var cardsFromFull: List<String>? = null
         if (canReadHand && region != null && total != null) {
             val regionLines = lines.filter { inRegion(it, region) }
@@ -172,7 +165,6 @@ class ScreenCaptureService : Service() {
         updateRound(parsed, cards, now)
         broadcastFrame(frame, cards)
 
-        // Slow path: OCR the cropped hand region (in several rotations) when cards are unknown.
         if (frameKey != null && cachedHand == null) {
             if (handBusy) {
                 if (activeHandKey != frameKey && pendingHand?.key != frameKey) {
@@ -280,28 +272,35 @@ class ScreenCaptureService : Service() {
         val total = parsed.playerTotal
         val dealer = parsed.dealerUp
         if (total != null) {
-            // The player's total is still on screen, so the round is not over. A temporarily
-            // unreadable dealer pill must not end the round.
             handMissingSince = 0L
             if (dealer != null) {
                 val values = cards?.let { HandCardParser.toValues(it) }
-                val advice = if (values != null) BlackjackEngine.advise(values, dealer)
-                else BlackjackEngine.adviseTotal(total, dealer)
+                val advice = if (values != null) {
+                    val results = ProbEngine.evaluate(values, dealer, shoe.snapshot())
+                    val best = results.firstOrNull()
+                    if (best != null) {
+                        BlackjackEngine.Advice(
+                            action = best.action,
+                            reason = "胜率${(best.winRate * 100).toInt()}% EV ${"%.2f".format(best.ev)}",
+                            probability = (best.winRate * 100).toInt()
+                        )
+                    } else {
+                        BlackjackEngine.advise(values, dealer)
+                    }
+                } else {
+                    BlackjackEngine.adviseTotal(total, dealer)
+                }
                 val cardLabel = cards?.let { HandCardParser.label(it) } ?: ""
                 val draft = activeRound
                 if (draft == null || draft.seatIndex != parsed.seatIndex) {
                     if (draft != null) finalizeRound()
                     activeRound = RoundDraft(now, now, parsed.seatIndex, cardLabel, total, dealer, advice.action)
                 } else {
-                    // Keep the latest snapshot only: if the total changed (a hit) and the new
-                    // cards are not readable, don't pair the old cards with the new total.
                     draft.cards = cardLabel
                     draft.total = total
                     draft.dealerUp = dealer
                     draft.advice = advice.action
                 }
-                // Keep showing the previous round's settlement bar while the next hand is
-                // played: rounds can be only a few seconds apart.
             }
         } else if (activeRound != null) {
             if (parsed.busted) activeRound?.busted = true
@@ -336,7 +335,6 @@ class ScreenCaptureService : Service() {
         if (frame.parsed.seatFound) {
             lastSeatFoundAt = now
         } else if (lastSeatFoundAt > 0 && now - lastSeatFoundAt < 2500) {
-            // Ignore a transient username miss; keep showing the last known reading.
             return
         }
         if (pendingSettleId > 0 && !RoundStore.isPending(this, pendingSettleId)) pendingSettleId = -1L
@@ -356,11 +354,15 @@ class ScreenCaptureService : Service() {
         val total = parsed.playerTotal
         val dealer = parsed.dealerUp
         val advice = if (total != null && dealer != null) {
-            if (cards != null) BlackjackEngine.advise(HandCardParser.toValues(cards), dealer).action
-            else BlackjackEngine.adviseTotal(total, dealer).action
+            if (cards != null) {
+                val results = ProbEngine.evaluate(HandCardParser.toValues(cards), dealer, shoe.snapshot())
+                results.firstOrNull()?.action ?: BlackjackEngine.advise(HandCardParser.toValues(cards), dealer).action
+            } else {
+                BlackjackEngine.adviseTotal(total, dealer).action
+            }
         } else "—"
-        return "座位=$seat（索引 ${parsed.seatIndex}） 庄家=${Labels.dealer(dealer ?: 0)} 我=${total ?: "—"} " +
-            "牌面=${cards?.let { HandCardParser.label(it) } ?: "未识别"} 建议=$advice 待结算=${pendingSettleId > 0}"
+        return "座位=$seat（索引 \( {parsed.seatIndex}） 庄家= \){Labels.dealer(dealer ?: 0)} 我=${total ?: "—"} " +
+            "牌面=${cards?.let { HandCardParser.label(it) } ?: "未识别"} 建议=\( advice 待结算= \){pendingSettleId > 0}"
     }
 
     private fun buildOverlayText(username: String, parsed: StakeParseResult, cards: List<String>?): String {
@@ -392,14 +394,32 @@ class ScreenCaptureService : Service() {
         if (dealer == null) {
             return "$title\n$handText\n等待庄家明牌…"
         }
-        val advice = if (cards != null) {
-            BlackjackEngine.advise(HandCardParser.toValues(cards), dealer)
+
+        // ===== 真实概率计算 =====
+        val values = cards?.let { HandCardParser.toValues(it) }
+        if (values != null) {
+            val results = ProbEngine.evaluate(values, dealer, shoe.snapshot())
+            val best = results.firstOrNull()
+            if (best != null) {
+                val winPct = (best.winRate * 100).toInt()
+                val bustPct = (best.bustRate * 100).toInt()
+                val evText = "%.2f".format(best.ev)
+                val insurance = if (dealer == 1) "\n保险：不买" else ""
+                return "$title\n庄家 ${Labels.dealer(dealer)} ｜ $handText\n" +
+                    "建议：${Labels.advice(best.action)}\n" +
+                    "胜率 ${winPct}%  爆牌 ${bustPct}%  EV $evText$insurance"
+            }
+        }
+
+        // 回退到基本策略
+        val advice = if (values != null) {
+            BlackjackEngine.advise(values, dealer)
         } else {
             BlackjackEngine.adviseTotal(total, dealer)
         }
         val insurance = if (BlackjackEngine.insuranceNote(dealer) != null) "\n保险：不买（基本策略）" else ""
         val note = if (cards == null) "\n注：未识别牌面，按硬牌计算" else ""
-        return "$title\n庄家 ${Labels.dealer(dealer)} ｜ $handText\n建议：${Labels.advice(advice.action)}$insurance$note"
+        return "$title\n庄家 ${Labels.dealer(dealer)} ｜ \( handText\n建议： \){Labels.advice(advice.action)}$insurance$note"
     }
 
     private fun isOwnAppScreen(lines: List<OcrLine>): Boolean = lines.any {
@@ -525,7 +545,11 @@ class ScreenCaptureService : Service() {
         val plane = image.planes.firstOrNull() ?: return null
         val pixelStride = plane.pixelStride
         val rowPadding = plane.rowStride - pixelStride * image.width
-        val bitmap = Bitmap.createBitmap(image.width + rowPadding / pixelStride, image.height, Bitmap.Config.ARGB_8888)
+        val bitmap = Bitmap.createBitmap(
+            image.width + rowPadding / pixelStride,
+            image.height,
+            Bitmap.Config.ARGB_8888
+        )
         val buffer: ByteBuffer = plane.buffer
         bitmap.copyPixelsFromBuffer(buffer)
         return Bitmap.createBitmap(bitmap, 0, 0, image.width, image.height).also { bitmap.recycle() }
