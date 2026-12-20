@@ -22,6 +22,16 @@ class ScreenCaptureService : Service() {
     private var analyzer: OcrAnalyzer? = null
     private var lastAnalyzeAt = 0L
 
+    // Android 14+ (targetSdk 34+) requires a registered MediaProjection.Callback before
+    // createVirtualDisplay(). Without it the system throws IllegalStateException and the
+    // capture service crashes as soon as the user grants screen capture.
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            // The user or the system ended screen sharing; don't keep the capture service alive.
+            stopSelf()
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createChannel()
         val notification = Notification.Builder(this, CHANNEL)
@@ -31,13 +41,25 @@ class ScreenCaptureService : Service() {
             .build()
         startForeground(7, notification)
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
-        val data = intent?.getParcelableExtra<Intent>(EXTRA_DATA) ?: return START_NOT_STICKY
+        val data = intent?.getParcelableExtra<Intent>(EXTRA_DATA)
+        if (data == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        projection = manager.getMediaProjection(resultCode, data)
+        // Stop any previous capture session before starting a new one.
+        releaseCapture()
+        val mediaProjection = manager.getMediaProjection(resultCode, data)
+        if (mediaProjection == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        mediaProjection.registerCallback(projectionCallback, null)
+        projection = mediaProjection
         val metrics = DisplayMetrics()
         (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(metrics)
         reader = ImageReader.newInstance(metrics.widthPixels, metrics.heightPixels, PixelFormat.RGBA_8888, 2)
-        projection?.createVirtualDisplay("BlackjackAI", metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
+        mediaProjection.createVirtualDisplay("BlackjackAI", metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
             0, reader?.surface, null, null)
         analyzer = OcrAnalyzer { text, cards ->
             sendBroadcast(Intent(ACTION_OCR_RESULT).apply {
@@ -55,14 +77,24 @@ class ScreenCaptureService : Service() {
                 }
             } finally { image.close() }
         }, null)
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        reader?.close()
-        analyzer?.close()
-        projection?.stop()
+        releaseCapture()
         super.onDestroy()
+    }
+
+    private fun releaseCapture() {
+        reader?.setOnImageAvailableListener(null, null)
+        reader?.close()
+        reader = null
+        analyzer?.close()
+        analyzer = null
+        projection?.unregisterCallback(projectionCallback)
+        projection?.stop()
+        projection = null
+        lastAnalyzeAt = 0L
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
