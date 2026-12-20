@@ -171,8 +171,10 @@ class StakeTableTracker {
             val value = parseTotalValue(line.text) ?: return@mapNotNull null
             val dx = abs(line.centerX - nameLine.centerX)
             val dy = nameLine.top - line.bottom
-            if (dx > width * 0.08f) return@mapNotNull null
-            if (dy < -height * 0.015f || dy > height * 0.06f) return@mapNotNull null
+            // Hand-total pills sit directly above the name. Bet chips are much higher and
+            // offset horizontally, so a tight window avoids treating a chip as the total.
+            if (dx > width * 0.06f) return@mapNotNull null
+            if (dy < -height * 0.01f || dy > height * 0.045f) return@mapNotNull null
             Triple(line, value, dx * 2.0 + abs(dy))
         }.minByOrNull { it.third }?.let { it.first to it.second }
     }
@@ -181,7 +183,7 @@ class StakeTableTracker {
         lines.any { line ->
             val dx = abs(line.centerX - nameLine.centerX)
             val dy = nameLine.top - line.bottom
-            dx <= width * 0.08f && dy >= -height * 0.015f && dy <= height * 0.06f &&
+            dx <= width * 0.06f && dy >= -height * 0.01f && dy <= height * 0.05f &&
                 bustPattern.containsMatchIn(line.text)
         }
 
@@ -193,9 +195,9 @@ class StakeTableTracker {
     ): Pair<OcrLine, Int>? {
         return lines.mapNotNull { line ->
             val value = parseTotalValue(line.text) ?: return@mapNotNull null
-            if (abs(line.centerX - x) > width * 0.055f) return@mapNotNull null
+            if (abs(line.centerX - x) > width * 0.05f) return@mapNotNull null
             val y = line.centerY.toFloat() / height
-            if (y < 0.44f || y > 0.62f) return@mapNotNull null
+            if (y < 0.49f || y > 0.58f) return@mapNotNull null
             Triple(line, value, abs(line.centerX - x))
         }.minByOrNull { it.third }?.let { it.first to it.second }
     }
@@ -307,7 +309,8 @@ class StakeTableTracker {
         )
         val overlayMarkers = listOf(
             "BLACKJACK AI", "识别到：", "识别到:", "未找到您的座位", "已定位座位",
-            "等待庄家", "等待发牌", "注：未识别", "本轮已结束", "本轮结果", "定位："
+            "等待庄家", "等待发牌", "注：未识别", "本轮已结束", "本轮结果", "定位：",
+            "上一局", "这一局结果", "已记录", "屏幕采集已停止", "请回到 App", "保险：不买"
         )
         val seatXFractions = floatArrayOf(0.101f, 0.216f, 0.350f, 0.497f, 0.643f, 0.777f, 0.897f)
         // Offsets (at 1080x2340) from the seat's total pill to the centre of its cards.

@@ -6,7 +6,10 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Matrix
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -28,18 +31,27 @@ class ScreenCaptureService : Service() {
     private var latestFrame: FrameState? = null
     private var handBusy = false
     private var activeHandKey: String? = null
+    private var handPendingVariants: MutableList<Bitmap> = mutableListOf()
+    private var handRanks: MutableList<String> = mutableListOf()
     private var pendingHand: HandRequest? = null
     private var cachedHandKey: String? = null
     private var cachedHand: List<String>? = null
     private var lastSeatFoundAt = 0L
-    private var lastWaiting = false
+    private var lastHandAttemptKey: String? = null
+    private var lastHandAttemptAt = 0L
+
+    private var activeRound: RoundDraft? = null
+    private var handMissingSince = 0L
+    private var pendingSettleId = -1L
 
     // Android 14+ (targetSdk 34+) requires a registered MediaProjection.Callback before
     // createVirtualDisplay(). Without it the system throws IllegalStateException and the
     // capture service crashes as soon as the user grants screen capture.
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            // The user or the system ended screen sharing; don't keep the capture service alive.
+            // The user or the system ended screen sharing (a system screen recorder starting
+            // also stops this projection: Android allows only one active projection).
+            broadcastCaptureState(false)
             stopSelf()
         }
     }
@@ -82,16 +94,16 @@ class ScreenCaptureService : Service() {
             }
         }
         tracker = StakeTableTracker()
-        analyzer = OcrAnalyzer { _, lines, bitmap ->
+        analyzer = OcrAnalyzer { text, lines, bitmap ->
             try {
-                processFrame(lines, bitmap)
+                processFrame(text, lines, bitmap)
             } finally {
                 bitmap.recycle()
             }
         }
-        handAnalyzer = OcrAnalyzer { _, lines, bitmap ->
+        handAnalyzer = OcrAnalyzer { text, lines, bitmap ->
             try {
-                processHand(lines)
+                processHand(text, lines)
             } finally {
                 bitmap.recycle()
             }
@@ -106,78 +118,138 @@ class ScreenCaptureService : Service() {
                 }
             } finally { image.close() }
         }, null)
+        broadcastCaptureState(true)
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         releaseCapture()
+        broadcastCaptureState(false)
         super.onDestroy()
     }
 
-    private fun processFrame(lines: List<OcrLine>, bitmap: Bitmap) {
+    private fun processFrame(text: String, lines: List<OcrLine>, bitmap: Bitmap) {
         // Don't let the app's own UI (when the user switches back to check the result)
         // overwrite the last table reading.
         if (isOwnAppScreen(lines)) return
+        val now = System.currentTimeMillis()
         val username = Prefs.stakeUsername(this)
-        val parsed = tracker?.parse(lines, username, bitmap.width, bitmap.height, System.currentTimeMillis()) ?: return
-        val width = bitmap.width
-        val height = bitmap.height
-        val waiting = tracker?.isWaitingForNextRound(lines, width, height) == true
-        if (!waiting && lastWaiting) {
-            // A new round is starting; discard cards cached for the previous round.
-            cachedHandKey = null
-            cachedHand = null
-        }
-        lastWaiting = waiting
+        val parsed = tracker?.parse(lines, username, bitmap.width, bitmap.height, now) ?: return
+        Diag.update(full = text)
 
-        val frameKey = if (parsed.seatFound && parsed.playerTotal != null && parsed.dealerUp != null && parsed.hand != null) {
-            "${parsed.seatIndex}|${parsed.playerTotal}|${parsed.dealerUp}"
-        } else null
+        val region = parsed.hand
+        val total = parsed.playerTotal
+        val dealer = parsed.dealerUp
+        val canReadHand = parsed.seatFound && total != null && dealer != null && region != null
+        val frameKey = if (canReadHand) "${parsed.seatIndex}|$total|$dealer" else null
+
+        // Fast path: card ranks that ML Kit already read in the full screenshot inside the
+        // hand region. This avoids a second OCR pass when the full pass is good enough.
+        var cardsFromFull: List<String>? = null
+        if (canReadHand && region != null && total != null) {
+            val regionLines = lines.filter { inRegion(it, region) }
+            Diag.update(region = regionLines.joinToString(" | ") { it.text })
+            val ranks = HandCardParser.extractRanks(regionLines)
+            cardsFromFull = HandCardParser.findHand(ranks, total)
+        }
+
         val frame = FrameState(username, parsed, frameKey)
         latestFrame = frame
 
         if (frameKey == null) {
             cachedHandKey = null
             cachedHand = null
+            recyclePendingHand()
+        } else if (cardsFromFull != null) {
+            cachedHandKey = frameKey
+            cachedHand = cardsFromFull
         } else if (cachedHandKey != frameKey) {
             cachedHandKey = frameKey
             cachedHand = null
         }
-        if (pendingHand != null && pendingHand?.key != frameKey) {
-            pendingHand?.bitmap?.recycle()
-            pendingHand = null
-        }
 
-        broadcastFrame(frame, if (cachedHandKey == frameKey) cachedHand else null)
+        val cards = if (cachedHandKey == frameKey) cachedHand else null
+        updateRound(parsed, cards, now)
+        broadcastFrame(frame, cards)
 
+        // Slow path: OCR the cropped hand region (in several rotations) when cards are unknown.
         if (frameKey != null && cachedHand == null) {
-            val region = parsed.hand ?: return
-            val crop = cropHand(bitmap, region) ?: return
-            val request = HandRequest(frameKey, crop)
             if (handBusy) {
-                pendingHand?.bitmap?.recycle()
-                pendingHand = request
-            } else {
+                if (activeHandKey != frameKey && pendingHand?.key != frameKey) {
+                    val request = buildHandRequest(frameKey, bitmap, region) ?: return
+                    recyclePendingHand()
+                    pendingHand = request
+                }
+            } else if (lastHandAttemptKey != frameKey || now - lastHandAttemptAt >= HAND_RETRY_MS) {
+                val request = buildHandRequest(frameKey, bitmap, region) ?: return
+                Diag.resetCrop()
                 startHand(request)
             }
         }
     }
 
-    private fun processHand(lines: List<OcrLine>) {
-        handBusy = false
+    private fun processHand(text: String, lines: List<OcrLine>) {
         val key = activeHandKey
-        activeHandKey = null
         val frame = latestFrame
         val total = frame?.parsed?.playerTotal
-        if (key != null && frame != null && frame.key == key && total != null) {
-            val ranks = HandCardParser.extractRanks(lines)
-            val hand = HandCardParser.findHand(ranks, total)
-            if (hand != null) {
-                cachedHandKey = key
-                cachedHand = hand
-                broadcastFrame(frame, hand)
-            }
+        if (key == null || frame == null || frame.key != key || total == null) {
+            finishHand()
+            return
         }
+        if (cachedHandKey == key && cachedHand != null) {
+            finishHand()
+            return
+        }
+        Diag.appendCrop(text)
+        handRanks += HandCardParser.extractRanks(lines)
+        val hand = HandCardParser.findHand(handRanks, total)
+        if (hand != null) {
+            cachedHandKey = key
+            cachedHand = hand
+            updateRound(frame.parsed, hand, System.currentTimeMillis())
+            broadcastFrame(frame, hand)
+            finishHand()
+            return
+        }
+        if (handPendingVariants.isNotEmpty()) {
+            analyzeNextVariant()
+        } else {
+            finishHand()
+        }
+    }
+
+    private fun startHand(request: HandRequest) {
+        handBusy = true
+        activeHandKey = request.key
+        handRanks.clear()
+        handPendingVariants.forEach { it.recycle() }
+        handPendingVariants = request.bitmaps.toMutableList()
+        lastHandAttemptKey = request.key
+        lastHandAttemptAt = System.currentTimeMillis()
+        analyzeNextVariant()
+    }
+
+    private fun analyzeNextVariant() {
+        if (handPendingVariants.isEmpty()) {
+            finishHand()
+            return
+        }
+        val next = handPendingVariants.removeAt(0)
+        val ocr = handAnalyzer
+        if (ocr == null) {
+            next.recycle()
+            finishHand()
+            return
+        }
+        ocr.analyze(next)
+    }
+
+    private fun finishHand() {
+        handBusy = false
+        activeHandKey = null
+        handRanks.clear()
+        handPendingVariants.forEach { it.recycle() }
+        handPendingVariants.clear()
         val pending = pendingHand
         pendingHand = null
         if (pending != null) {
@@ -185,20 +257,76 @@ class ScreenCaptureService : Service() {
             if (current != null && current.key == pending.key && cachedHandKey != pending.key) {
                 startHand(pending)
             } else {
-                pending.bitmap.recycle()
+                pending.bitmaps.forEach { it.recycle() }
             }
         }
     }
 
-    private fun startHand(request: HandRequest) {
-        val ocr = handAnalyzer
-        if (ocr == null) {
-            request.bitmap.recycle()
-            return
+    private fun exitHand() {
+        handBusy = false
+        activeHandKey = null
+        handRanks.clear()
+        handPendingVariants.forEach { it.recycle() }
+        handPendingVariants.clear()
+    }
+
+    private fun recyclePendingHand() {
+        pendingHand?.bitmaps?.forEach { it.recycle() }
+        pendingHand = null
+    }
+
+    private fun updateRound(parsed: StakeParseResult, cards: List<String>?, now: Long) {
+        if (!parsed.seatFound) return
+        val total = parsed.playerTotal
+        val dealer = parsed.dealerUp
+        if (total != null) {
+            // The player's total is still on screen, so the round is not over. A temporarily
+            // unreadable dealer pill must not end the round.
+            handMissingSince = 0L
+            if (dealer != null) {
+                val values = cards?.let { HandCardParser.toValues(it) }
+                val advice = if (values != null) BlackjackEngine.advise(values, dealer)
+                else BlackjackEngine.adviseTotal(total, dealer)
+                val cardLabel = cards?.let { HandCardParser.label(it) } ?: ""
+                val draft = activeRound
+                if (draft == null || draft.seatIndex != parsed.seatIndex) {
+                    if (draft != null) finalizeRound()
+                    activeRound = RoundDraft(now, now, parsed.seatIndex, cardLabel, total, dealer, advice.action)
+                } else {
+                    if (cardLabel.isNotEmpty()) draft.cards = cardLabel
+                    draft.total = total
+                    draft.dealerUp = dealer
+                    draft.advice = advice.action
+                }
+                // Keep showing the previous round's settlement bar while the next hand is
+                // played: rounds can be only a few seconds apart.
+            }
+        } else if (activeRound != null) {
+            if (parsed.busted) activeRound?.busted = true
+            if (handMissingSince == 0L) {
+                handMissingSince = now
+            } else if (now - handMissingSince >= ROUND_GAP_MS) {
+                finalizeRound()
+            }
         }
-        handBusy = true
-        activeHandKey = request.key
-        ocr.analyze(request.bitmap)
+    }
+
+    private fun finalizeRound() {
+        val draft = activeRound ?: return
+        val record = RoundRecord(
+            id = draft.id,
+            time = draft.time,
+            cards = draft.cards,
+            total = draft.total,
+            dealerUp = draft.dealerUp,
+            advice = draft.advice,
+            outcome = null,
+            busted = draft.busted
+        )
+        RoundStore.append(this, record)
+        pendingSettleId = draft.id
+        activeRound = null
+        handMissingSince = 0L
     }
 
     private fun broadcastFrame(frame: FrameState, cards: List<String>?) {
@@ -209,13 +337,28 @@ class ScreenCaptureService : Service() {
             // Ignore a transient username miss; keep showing the last known reading.
             return
         }
+        if (pendingSettleId > 0 && !RoundStore.isPending(this, pendingSettleId)) pendingSettleId = -1L
         val overlay = buildOverlayText(frame.username, frame.parsed, cards)
+        Diag.update(summary = buildSummary(frame.parsed, cards))
         sendBroadcast(Intent(ACTION_OCR_RESULT).setPackage(packageName).apply {
             putExtra(EXTRA_OVERLAY_TEXT, overlay)
             putExtra(EXTRA_PLAYER_TOTAL, frame.parsed.playerTotal ?: 0)
             putExtra(EXTRA_DEALER_UP, frame.parsed.dealerUp ?: 0)
             putExtra(EXTRA_PLAYER_CARDS, cards?.let { HandCardParser.toValues(it).toIntArray() } ?: IntArray(0))
+            putExtra(EXTRA_SETTLE_ID, pendingSettleId)
         })
+    }
+
+    private fun buildSummary(parsed: StakeParseResult, cards: List<String>?): String {
+        val seat = parsed.seatName ?: "—"
+        val total = parsed.playerTotal
+        val dealer = parsed.dealerUp
+        val advice = if (total != null && dealer != null) {
+            if (cards != null) BlackjackEngine.advise(HandCardParser.toValues(cards), dealer).action
+            else BlackjackEngine.adviseTotal(total, dealer).action
+        } else "—"
+        return "座位=$seat（索引 ${parsed.seatIndex}） 庄家=${Labels.dealer(dealer ?: 0)} 我=${total ?: "—"} " +
+            "牌面=${cards?.let { HandCardParser.label(it) } ?: "未识别"} 建议=$advice 待结算=${pendingSettleId > 0}"
     }
 
     private fun buildOverlayText(username: String, parsed: StakeParseResult, cards: List<String>?): String {
@@ -229,54 +372,83 @@ class ScreenCaptureService : Service() {
             }
         }
         val seat = parsed.seatName ?: username
+        val title = "BLACKJACK AI · $seat"
         if (parsed.busted) {
-            val dealerText = parsed.dealerUp?.let { dealerLabel(it) }
+            val dealerText = parsed.dealerUp?.let { Labels.dealer(it) }
             return if (dealerText != null) {
-                "BLACKJACK AI\n庄家 $dealerText ｜ 我 爆牌\n定位：$seat"
+                "$title\n庄家 $dealerText ｜ 我 爆牌"
             } else {
-                "BLACKJACK AI\n已定位座位：$seat\n本轮结果：爆牌"
+                "$title\n本轮结果：爆牌"
             }
         }
         val total = parsed.playerTotal
         if (total == null) {
-            return "BLACKJACK AI\n已定位座位：$seat\n等待发牌…"
+            return "$title\n等待发牌…"
         }
         val dealer = parsed.dealerUp
         val handText = if (cards != null) "我 ${HandCardParser.label(cards)} = $total" else "我 $total"
         if (dealer == null) {
-            return "BLACKJACK AI\n$handText\n等待庄家明牌…"
+            return "$title\n$handText\n等待庄家明牌…"
         }
         val advice = if (cards != null) {
             BlackjackEngine.advise(HandCardParser.toValues(cards), dealer)
         } else {
-            BlackjackEngine.advise(listOf(total), dealer)
+            BlackjackEngine.adviseTotal(total, dealer)
         }
+        val insurance = if (BlackjackEngine.insuranceNote(dealer) != null) "\n保险：不买（基本策略）" else ""
         val note = if (cards == null) "\n注：未识别牌面，按硬牌计算" else ""
-        return "BLACKJACK AI\n庄家 ${dealerLabel(dealer)} ｜ $handText\n建议：${adviceLabel(advice.action)}$note"
+        return "$title\n庄家 ${Labels.dealer(dealer)} ｜ $handText\n建议：${Labels.advice(advice.action)}$insurance$note"
     }
 
     private fun isOwnAppScreen(lines: List<OcrLine>): Boolean = lines.any {
         it.text.contains("实时分析仪表盘") || it.text.contains("授权屏幕采集") ||
-            it.text.contains("Stake 用户名") || it.text.contains("分析策略")
+            it.text.contains("Stake 用户名") || it.text.contains("分析策略") ||
+            it.text.contains("战绩统计") || it.text.contains("识别诊断") ||
+            it.text.contains("最近记录") || it.text.contains("清空战绩") ||
+            it.text.contains("识别调试")
     }
 
-    private fun cropHand(bitmap: Bitmap, region: HandRegion): Bitmap? {
-        if (region.width < 20 || region.height < 20) return null
+    private fun inRegion(line: OcrLine, region: HandRegion): Boolean =
+        line.centerX in (region.left - 10)..(region.right + 10) &&
+            line.centerY in (region.top - 10)..(region.bottom + 10)
+
+    private fun buildHandRequest(key: String, bitmap: Bitmap, region: HandRegion?): HandRequest? {
+        if (region == null || region.width < 20 || region.height < 20) return null
         return try {
             val left = region.left.coerceIn(0, bitmap.width - 1)
             val top = region.top.coerceIn(0, bitmap.height - 1)
             val width = region.width.coerceIn(1, bitmap.width - left)
             val height = region.height.coerceIn(1, bitmap.height - top)
             val crop = Bitmap.createBitmap(bitmap, left, top, width, height)
-            val scaled = Bitmap.createScaledBitmap(crop, width * 2, height * 2, true)
-            if (scaled !== crop) crop.recycle()
-            scaled
+            val base = Bitmap.createScaledBitmap(crop, (width * 2.4f).toInt(), (height * 2.4f).toInt(), true)
+            if (base !== crop) crop.recycle()
+            HandRequest(key, mutableListOf(base, rotateBitmap(base, 20f), rotateBitmap(base, -20f)))
         } catch (_: Exception) {
             null
         }
     }
 
+    private fun rotateBitmap(source: Bitmap, degrees: Float): Bitmap {
+        val matrix = Matrix()
+        matrix.postRotate(degrees)
+        val bounds = RectF(0f, 0f, source.width.toFloat(), source.height.toFloat())
+        matrix.mapRect(bounds)
+        val rotated = Bitmap.createBitmap(bounds.width().toInt(), bounds.height().toInt(), Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(rotated)
+        matrix.postTranslate(-bounds.left, -bounds.top)
+        canvas.drawBitmap(source, matrix, null)
+        return rotated
+    }
+
+    private fun broadcastCaptureState(active: Boolean) {
+        sendBroadcast(
+            Intent(ACTION_CAPTURE_STATE).setPackage(packageName)
+                .putExtra(EXTRA_CAPTURE_ACTIVE, active)
+        )
+    }
+
     private fun releaseCapture() {
+        finalizeRound()
         reader?.setOnImageAvailableListener(null, null)
         reader?.close()
         reader = null
@@ -284,31 +456,22 @@ class ScreenCaptureService : Service() {
         analyzer = null
         handAnalyzer?.close()
         handAnalyzer = null
-        pendingHand?.bitmap?.recycle()
-        pendingHand = null
-        handBusy = false
-        activeHandKey = null
+        exitHand()
+        recyclePendingHand()
         cachedHandKey = null
         cachedHand = null
         latestFrame = null
         lastSeatFoundAt = 0L
-        lastWaiting = false
+        lastHandAttemptKey = null
+        lastHandAttemptAt = 0L
+        activeRound = null
+        handMissingSince = 0L
+        pendingSettleId = -1L
         tracker?.reset()
         projection?.unregisterCallback(projectionCallback)
         projection?.stop()
         projection = null
         lastAnalyzeAt = 0L
-    }
-
-    private fun dealerLabel(value: Int): String = if (value == 1) "A" else value.toString()
-
-    private fun adviceLabel(action: String): String = when (action) {
-        "HIT" -> "要牌 HIT"
-        "STAND" -> "停牌 STAND"
-        "DOUBLE" -> "加倍 DOUBLE"
-        "SPLIT" -> "分牌 SPLIT"
-        "BLACKJACK" -> "BLACKJACK"
-        else -> action
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -321,23 +484,39 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    private data class RoundDraft(
+        val id: Long,
+        val time: Long,
+        val seatIndex: Int,
+        var cards: String,
+        var total: Int,
+        var dealerUp: Int,
+        var advice: String,
+        var busted: Boolean = false
+    )
+
     private data class FrameState(
         val username: String,
         val parsed: StakeParseResult,
         val key: String?
     )
 
-    private data class HandRequest(val key: String, val bitmap: Bitmap)
+    private data class HandRequest(val key: String, val bitmaps: List<Bitmap>)
 
     companion object {
         const val ACTION_OCR_RESULT = "com.example.blackjackai.OCR_RESULT"
+        const val ACTION_CAPTURE_STATE = "com.example.blackjackai.CAPTURE_STATE"
         const val EXTRA_OVERLAY_TEXT = "overlay_text"
         const val EXTRA_PLAYER_TOTAL = "player_total"
         const val EXTRA_DEALER_UP = "dealer_up"
         const val EXTRA_PLAYER_CARDS = "player_cards"
+        const val EXTRA_SETTLE_ID = "settle_id"
+        const val EXTRA_CAPTURE_ACTIVE = "capture_active"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "projection_data"
         private const val CHANNEL = "blackjack_capture"
+        private const val HAND_RETRY_MS = 1200L
+        private const val ROUND_GAP_MS = 2500L
     }
 
     private fun imageToBitmap(image: android.media.Image): Bitmap? {

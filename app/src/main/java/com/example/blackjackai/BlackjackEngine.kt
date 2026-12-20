@@ -46,6 +46,24 @@ object BlackjackEngine {
         return Advice(action, "玩家 ${if (soft) "软" else "硬"} $total，对庄家 ${upLabel(up)}", confidence(action))
     }
 
+    /**
+     * Advice when only the hand total is known (cards were not recognized). The total is
+     * treated as a hard total and doubling is never suggested because the card count is
+     * unknown. This keeps the total-only fallback useful instead of returning "输入牌面".
+     */
+    fun adviseTotal(total: Int, dealerUp: Int): Advice {
+        val up = if (dealerUp == 1) 11 else dealerUp
+        if (up !in 2..11) return Advice("输入牌面", "请输入庄家明牌", 0)
+        if (total > 21) return Advice("爆牌", "玩家点数为 $total", 0)
+        if (total < 4) return Advice("输入牌面", "玩家点数无效", 0)
+        val action = hardAction(total, up, twoCards = false)
+        return Advice(action, "按点数 $total（硬牌），对庄家 ${upLabel(up)}", confidence(action))
+    }
+
+    /** Basic strategy never takes insurance (useful note when the dealer shows an ace). */
+    fun insuranceNote(dealerUp: Int): String? =
+        if (dealerUp == 1 || dealerUp == 11) "保险：不买（基本策略）" else null
+
     private fun pairAction(rank: Int, up: Int): String? = when (rank) {
         1 -> "SPLIT" // A,A
         2, 3 -> if (up in 2..7) "SPLIT" else "HIT"
